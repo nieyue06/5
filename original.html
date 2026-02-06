@@ -15707,20 +15707,43 @@ window.PERF_MONITOR = {
 
             // ───────────────────────── Static helpers（只初始化一次） ─────────────────────────
             const PM = renderParallaxMountains.__PM || (renderParallaxMountains.__PM = (() => {
-                const CHUNK_W = 512;   // 山脉“横向缓存块”宽度（px）
+                const CHUNK_W = 512;   // 山脉"横向缓存块"宽度（px）
                 const OVERLAP = 64;    // 两侧重叠，避免 chunk 拼接处的描边断裂
                 const PAD_CHUNKS = 2;  // 视野外多缓存几个 chunk，减少移动时抖动/瞬时生成
 
+                // --- OffscreenCanvas 端到端兼容性检测 ---
+                // 某些浏览器声明 OffscreenCanvas 但 getContext('2d') 或 drawImage 不可用，
+                // 此处做一次性测试，测试失败则永远回退到普通 <canvas>。
+                let useOffscreen = false;
+                try {
+                    if (typeof OffscreenCanvas !== 'undefined') {
+                        const probe = new OffscreenCanvas(1, 1);
+                        const pCtx = probe.getContext('2d');
+                        if (pCtx) {
+                            pCtx.fillStyle = '#f00';
+                            pCtx.fillRect(0, 0, 1, 1);
+                            // 验证能否被 drawImage 消费（在主线程 canvas 上测试）
+                            const dest = document.createElement('canvas');
+                            dest.width = 1; dest.height = 1;
+                            const dCtx = dest.getContext('2d');
+                            if (dCtx) {
+                                dCtx.drawImage(probe, 0, 0);
+                                const px = dCtx.getImageData(0, 0, 1, 1).data;
+                                // 确认像素确实被复制过来（红色通道 > 200）
+                                useOffscreen = (px[0] > 200);
+                            }
+                        }
+                    }
+                } catch (_) { useOffscreen = false; }
+
                 const makeCanvas = (cw, ch) => {
                     let c = null;
-                    // OffscreenCanvas：更快且不进 DOM（不支持会回退）
-                    if (typeof OffscreenCanvas !== 'undefined') {
+                    if (useOffscreen) {
                         try { c = new OffscreenCanvas(cw, ch); } catch (_) { c = null; }
                     }
                     if (!c) {
                         c = document.createElement('canvas');
                     }
-                    // 无论 OffscreenCanvas / Canvas 都支持 width/height
                     c.width = cw;
                     c.height = ch;
                     return c;
@@ -15732,7 +15755,7 @@ window.PERF_MONITOR = {
                     }
                 };
 
-                return { CHUNK_W, OVERLAP, PAD_CHUNKS, makeCanvas, getCtx };
+                return { CHUNK_W, OVERLAP, PAD_CHUNKS, makeCanvas, getCtx, useOffscreen };
             })());
 
             const low = !!renderer.lowPower;
@@ -15775,11 +15798,20 @@ window.PERF_MONITOR = {
             const over = cache.over;
             const fullW = chunkW + over * 2;
 
-            // chunk 构建：只在“第一次进入视野”时生成（大幅减少每帧噪声/路径计算）
+            // chunk 构建：只在"第一次进入视野"时生成（大幅减少每帧噪声/路径计算）
             const buildChunk = (layer, li, chunkIndex) => {
-                const canvas = PM.makeCanvas(fullW, h);
-                const g = PM.getCtx(canvas);
-                if (!g) return { canvas };
+                let canvas = PM.makeCanvas(fullW, h);
+                let g = PM.getCtx(canvas);
+                // 如果获取 context 失败（OffscreenCanvas 部分兼容），回退到普通 canvas 重试
+                if (!g) {
+                    try {
+                        canvas = document.createElement('canvas');
+                        canvas.width = fullW;
+                        canvas.height = h;
+                        g = canvas.getContext('2d', { alpha: true });
+                    } catch (_) { g = null; }
+                }
+                if (!g) return { canvas, failed: true };
 
                 g.clearRect(0, 0, fullW, h);
 
@@ -15916,13 +15948,22 @@ window.PERF_MONITOR = {
                 // 绘制可见 chunk（裁剪掉 overlap 区域，拼接处无缝）
                 for (let ci = first; ci <= last; ci++) {
                     const chunk = map.get(ci);
-                    if (!chunk || !chunk.canvas) continue;
+                    if (!chunk || !chunk.canvas || chunk.failed) continue;
 
                     const dx = (ci * chunkW) - camP; // chunkStart - camOffset
                     try {
                         ctx.drawImage(chunk.canvas, over, 0, chunkW, h, dx, 0, chunkW, h);
-                    } catch (_) {
-                        // 某些极端环境下 OffscreenCanvas.drawImage 可能失败：降级为不渲染山脉（不影响游戏）
+                    } catch (drawErr) {
+                        // drawImage 失败时（OffscreenCanvas 兼容性问题），用普通 canvas 重建该 chunk
+                        try {
+                            const rebuilt = buildChunk(layer, li, ci);
+                            if (rebuilt && rebuilt.canvas && !rebuilt.failed) {
+                                map.set(ci, rebuilt);
+                                ctx.drawImage(rebuilt.canvas, over, 0, chunkW, h, dx, 0, chunkW, h);
+                            }
+                        } catch (_) {
+                            // 彻底失败：静默跳过，不影响游戏
+                        }
                     }
                 }
             }
@@ -15954,7 +15995,7 @@ window.PERF_MONITOR = {
 
             ctx.save();
             ctx.fillStyle = cache.fogGrad;
-            ctx.fillRect(0, h * 0.35, w, h);
+            ctx.fillRect(0, h * 0.35, w, h * 0.65);
             ctx.restore();
         }
 
@@ -16605,8 +16646,13 @@ window.PERF_MONITOR = {
             }
 
             _getSkyBucket(t) {
-                // Simple bucket to avoid thrashing
-                return (t * 100) | 0;
+                // 返回 0-3 的离散桶值，与山脉主题映射保持一致
+                // (原实现 (t*100)|0 返回 0-100，导致山脉主题始终为 'dusk' 且缓存频繁失效)
+                if (t < 0.2) return 0;      // night
+                if (t < 0.3) return 1;      // dawn
+                if (t < 0.7) return 2;      // day
+                if (t < 0.8) return 3;      // dusk
+                return 0;                   // night
             }
 
             _getSkyKey(t, bucket) {
